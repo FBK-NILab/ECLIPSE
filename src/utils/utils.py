@@ -2,38 +2,9 @@ import math
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-import torch
-from torch_geometric.data import Data, Batch
 from tqdm import tqdm
 
-from ..models import get_model
-
-
-def get_edge_index(n_points):
-    idx = torch.arange(n_points - 1, dtype=torch.long)
-    top = torch.cat([idx, idx + 1])
-    bot = torch.cat([idx + 1, idx])
-
-    return torch.stack([top, bot], dim=0).contiguous()
-
-
-def get_geometric_data(streamlines):
-
-    lines = [torch.as_tensor(line, dtype=torch.float32) for line in streamlines]
-
-    data_list = []
-
-    for line in lines:
-        n_points = line.shape[0]
-        eidx = get_edge_index(n_points)
-
-        d = Data()
-        d.x = line
-        d.pos = line
-        d.edge_index = eidx
-        data_list.append(d)
-
-    return data_list
+from ..models import get_model, load_checkpoint, webgpu_device
 
 
 def check_embedding_params(chunk_dim, workers):
@@ -50,7 +21,18 @@ def check_streamlines(streamlines):
             raise ValueError(f'Each streamline must have shape (n_points, 3), streamline {i} has shape {shape}')
 
 
-def load_model(checkpoint_path, use_gpu, cuda, verbose):
+BACKENDS = ('webgpu', 'torch')
+
+
+def load_model(checkpoint_path, use_gpu, cuda, verbose, backend='webgpu'):
+    """Load ECLIPSE with the chosen backend.
+
+    backend is 'webgpu' (no PyTorch needed: WebGPU on the GPU, NumPy on the CPU) or
+    'torch' (the original PyTorch model: CUDA on the GPU, PyTorch on the CPU; needs
+    torch and torch_geometric).
+    """
+    if backend not in BACKENDS:
+        raise ValueError(f'Unknown backend {backend}, choose one among {BACKENDS}')
     model_config = {
         'input_size': 3,
         'hidden_dims_ec': [64, 64, 64],
@@ -60,51 +42,55 @@ def load_model(checkpoint_path, use_gpu, cuda, verbose):
         'batch_norm': True,
         'activation': 'relu'
     }
-    eclipse = get_model(model_config)
 
-    state_dict = torch.load(checkpoint_path, map_location='cpu')
-    eclipse.load_state_dict(state_dict['model'], strict=True)
+    if backend == 'torch':
+        try:
+            from ..models.ECLIPSE_torch import load_torch_model  # imported here so PyTorch stays optional
+        except ImportError as e:
+            raise ImportError('The torch backend needs torch and torch_geometric: '
+                              'pip install torch torch_geometric') from e
+        eclipse = load_torch_model(model_config, checkpoint_path, cuda if use_gpu else None)
+        if verbose:
+            print('Model state dict loaded')
+            if eclipse.on_gpu:
+                import torch
+                print(f'Running on {torch.cuda.get_device_name(eclipse.device)} (PyTorch, CUDA)')
+        return eclipse
 
-    eclipse.eval()
-    if use_gpu:
-        eclipse.to(f'cuda:{cuda}')
+    state_dict = load_checkpoint(checkpoint_path)['model']
+    device = webgpu_device(cuda) if use_gpu else None
+    eclipse = get_model(model_config, state_dict, device=device)
 
     if verbose:
         print('Model state dict loaded')
+        if device is not None:
+            print(f'Running on {device.adapter.info["device"]} ({device.adapter.info["backend_type"]})')
 
     return eclipse
 
 
-@torch.no_grad()  # grad mode is thread-local, so it must be set here and not only in the caller
-def model_embed(eclipse, data_chunk, device):
-    batch = Batch.from_data_list(data_chunk).to(device)
-    return eclipse.embed(batch).cpu().numpy()
-
-
-@torch.no_grad()
 def embed_streamlines(eclipse, streamlines, chunk_dim=10000, verbose=False, workers=None):
     """Embed a list of streamlines (each an (N_points, 3) array) with ECLIPSE.
 
-    Runs on the model's device. Chunks are embedded in parallel threads only when workers > 1 and the model is on CPU.
+    eclipse is the model returned by load_model, with either backend.
+    Chunks are embedded in parallel threads only when workers > 1 and the model is on CPU.
     Returns an np.ndarray of shape (n_streamlines, embedding_size), in the same order as the input.
     """
     n_streamlines = len(streamlines)
     if n_streamlines == 0:
         return np.empty((0, eclipse.embedding_size), dtype=np.float32)
 
-    device = next(eclipse.parameters()).device
-    geometric_data = get_geometric_data(streamlines)
     chunks = math.ceil(n_streamlines / chunk_dim)
-    data_chunks = [geometric_data[i * chunk_dim:(i + 1) * chunk_dim] for i in range(chunks)]
+    data_chunks = [streamlines[i * chunk_dim:(i + 1) * chunk_dim] for i in range(chunks)]
     desc = f'Embedding data chunks (each chunk is {chunk_dim} streamlines)'
 
-    parallel = workers is not None and workers > 1 and device.type == 'cpu'
+    parallel = workers is not None and workers > 1 and not eclipse.on_gpu
     if not parallel:
         iterator = tqdm(data_chunks, desc=desc, dynamic_ncols=True) if verbose else data_chunks
-        embeddings = [model_embed(eclipse, chunk, device) for chunk in iterator]
+        embeddings = [eclipse.embed(chunk) for chunk in iterator]
     else:
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            results = executor.map(lambda chunk: model_embed(eclipse, chunk, device), data_chunks)  # keeps the chunk order
+            results = executor.map(eclipse.embed, data_chunks)  # keeps the chunk order
             if verbose:
                 results = tqdm(results, total=chunks, desc=desc, dynamic_ncols=True)
             embeddings = list(results)
