@@ -14,7 +14,12 @@ class InferenceOnlyParameters:
         self.parser.add_argument('-y', help='Whether to overwrite the output file if it already exists',
                                  default=False, action='store_true', required=False, dest='auto_yes')
         self.parser.add_argument('-v', help='Whether to use verbose output or not', action='store_true', dest='verbose', default=False)
-        self.parser.add_argument('--cuda', help='Which GPU to use for embedding', type=int, default=None, required=False, dest='cuda')
+        self.parser.add_argument('--gpu', '--cuda', help='Index of the GPU to use for embedding. With the webgpu backend 0 is the most powerful one, '
+                                 'with the torch backend it is the CUDA device index. If not given, the CPU is used',
+                                 type=int, default=None, required=False, dest='cuda')
+        self.parser.add_argument('--backend', help='Implementation of the model: webgpu (no PyTorch needed) or torch '
+                                 '(the original PyTorch model, runs with CUDA on the GPU; needs torch and torch_geometric)',
+                                 choices=['webgpu', 'torch'], default='webgpu', required=False, dest='backend')
         self.parser.add_argument('--chunk-dim', help='Number of streamlines embedded at once (lower it if you run out of memory)',
                                  type=int, default=10000, required=False, dest='chunk_dim')
         self.parser.add_argument('--workers', help='Number of workers used to embed the streamlines',
