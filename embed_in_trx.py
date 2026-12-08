@@ -18,14 +18,16 @@ def get_output_file(data_path, out_path):
 
 
 def main(checkpoint_path, data_path, out_path, reference='same', save_out=False, use_gpu=False, cuda=0, verbose=False,
-         chunk_dim=10000, workers=None):
+         chunk_dim=10000, workers=None, backend='webgpu'):
 
     if data_path.lower().endswith('.tck') and reference == 'same':
         raise ValueError('A .tck tractogram has no spatial header: a reference image must be provided')
     check_embedding_params(chunk_dim, workers)
 
-    eclipse = load_model(checkpoint_path, use_gpu, cuda, verbose)
+    eclipse = load_model(checkpoint_path, use_gpu, cuda, verbose, backend=backend)
     sft = load_tractogram(data_path, reference)
+    if verbose:
+        print(f'Loaded tractogram with {len(sft.streamlines)} streamlines')
     new_sft = embed_tractogram(eclipse, sft, chunk_dim, verbose, workers=workers)
 
     if save_out:
@@ -83,4 +85,5 @@ if __name__ == '__main__':
                 print('Please change the output path and re-run the script')
                 sys.exit(1)
 
-    result = main(checkpoint_path, data_path, out_path, reference, save_out, use_gpu, cuda, verbose, chunk_dim, workers=workers)
+    result = main(checkpoint_path, data_path, out_path, reference, save_out, use_gpu, cuda, verbose, chunk_dim, workers=workers,
+                  backend=args.backend)

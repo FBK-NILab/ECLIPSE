@@ -1,5 +1,7 @@
 numpy~=2.2.6
 dipy~=1.11.0
 tqdm~=4.67.3
-torch~=2.8.0
-torch_geometric~=2.7.0
+wgpu~=0.31.0
+# Optional, only for --backend torch (the original PyTorch/CUDA model):
+# torch~=2.8.0
+# torch_geometric~=2.7.0
