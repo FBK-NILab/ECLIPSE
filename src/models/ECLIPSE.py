@@ -311,20 +311,77 @@ def webgpu_device(index=None, *, allow_software=False):
 
 # ----------------------------------------------------------------------------- graph helpers
 
-def _graph(streamlines):
+def _is_array_sequence(streamlines):
+    return (
+        isinstance(getattr(streamlines, '_data', None), np.ndarray)
+        and isinstance(getattr(streamlines, '_offsets', None), np.ndarray)
+        and isinstance(getattr(streamlines, '_lengths', None), np.ndarray)
+    )
+
+
+def _contiguous_slice(streamlines, start, end, lengths, n_nodes):
+    data = streamlines._data
+    if data.ndim != 2 or data.shape[1] != 3:
+        return None
+    sub_offsets = streamlines._offsets[start:end]
+    if len(sub_offsets) > 1 and not np.all(sub_offsets[1:] == sub_offsets[:-1] + lengths[:-1]):
+        return None
+    p0 = int(sub_offsets[0])
+    p1 = int(sub_offsets[-1] + lengths[-1])
+    if 0 <= p0 <= p1 <= len(data) and (p1 - p0) == n_nodes:
+        return np.ascontiguousarray(data[p0:p1], dtype=np.float32)
+    return None
+
+
+def _graph(streamlines, start=0, end=None):
     """Concatenated points, neighbour flags and per-streamline node offsets."""
-    lengths = np.array([len(line) for line in streamlines], dtype=np.int64)
-    offsets = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64)
-    n_nodes = int(offsets[-1])
-    if n_nodes:
-        points = np.concatenate([np.asarray(line, dtype=np.float32).reshape(-1, 3) for line in streamlines])
+    if end is None:
+        end = len(streamlines)
+
+    if isinstance(streamlines, np.ndarray) and streamlines.ndim == 3 and streamlines.shape[2] == 3:
+        sub = streamlines[start:end]
+        n_lines, n_pts, _ = sub.shape
+        lengths = np.full(n_lines, n_pts, dtype=np.int64)
+        offsets = np.arange(n_lines + 1, dtype=np.int64) * n_pts
+        n_nodes = int(offsets[-1])
+        points = (
+            np.ascontiguousarray(sub, dtype=np.float32).reshape(-1, 3)
+            if n_nodes else np.empty((0, 3), dtype=np.float32)
+        )
     else:
-        points = np.empty((0, 3), dtype=np.float32)
-    index = np.arange(n_nodes)
-    start = np.repeat(offsets[:-1], lengths)
-    end = np.repeat(offsets[1:], lengths)
-    flags = (index > start).astype(np.uint32) | ((index < end - 1).astype(np.uint32) << 1)
-    return np.ascontiguousarray(points), flags, offsets
+        is_seq = _is_array_sequence(streamlines)
+        if is_seq:
+            lengths = np.asarray(streamlines._lengths[start:end], dtype=np.int64)
+        else:
+            sub = streamlines if (start == 0 and end == len(streamlines)) else streamlines[start:end]
+            lengths = np.array([len(line) for line in sub], dtype=np.int64)
+
+        offsets = np.empty(len(lengths) + 1, dtype=np.int64)
+        offsets[0] = 0
+        np.cumsum(lengths, out=offsets[1:])
+        n_nodes = int(offsets[-1])
+
+        if n_nodes == 0:
+            points = np.empty((0, 3), dtype=np.float32)
+        else:
+            points = _contiguous_slice(streamlines, start, end, lengths, n_nodes) if is_seq else None
+            if points is None:
+                items = (streamlines[i] for i in range(start, end)) if is_seq else sub
+                points = np.ascontiguousarray(
+                    np.concatenate([np.asarray(line, dtype=np.float32).reshape(-1, 3) for line in items]),
+                    dtype=np.float32,
+                )
+
+    flags = np.full(n_nodes, 3, dtype=np.uint32)
+    if n_nodes:
+        if lengths.min() > 0:
+            flags[offsets[:-1]] &= np.uint32(2)
+            flags[offsets[1:] - 1] &= np.uint32(1)
+        else:
+            nonempty = lengths > 0
+            flags[offsets[:-1][nonempty]] &= np.uint32(2)
+            flags[offsets[1:][nonempty] - 1] &= np.uint32(1)
+    return points, flags, offsets
 
 
 # ----------------------------------------------------------------------------- model
@@ -645,6 +702,29 @@ class ECLIPSE:
 
     def _batches(self, streamlines):
         """Split the streamlines in consecutive batches of at most _node_limit points."""
+        n_lines = len(streamlines)
+        if n_lines == 0:
+            yield 0, 0
+            return
+        if isinstance(streamlines, np.ndarray) and streamlines.ndim == 3:
+            n_pts = streamlines.shape[1]
+            step = max(1, self._node_limit // n_pts) if n_pts > 0 else n_lines
+            for start in range(0, n_lines, step):
+                yield start, min(start + step, n_lines)
+            return
+        if _is_array_sequence(streamlines):
+            cum = np.cumsum(np.asarray(streamlines._lengths, dtype=np.int64))
+            limit = self._node_limit
+            start = 0
+            while start < n_lines:
+                base = int(cum[start - 1]) if start else 0
+                end = int(np.searchsorted(cum, base + limit, side='right'))
+                if end <= start:
+                    end = start + 1
+                yield start, end
+                start = end
+            return
+
         start, nodes = 0, 0
         for i, line in enumerate(streamlines):
             n = len(line)
@@ -658,7 +738,7 @@ class ECLIPSE:
         device = self.device
         results = []
         for start, end in self._batches(streamlines):
-            points, flags, offsets = _graph(streamlines[start:end])
+            points, flags, offsets = _graph(streamlines, start, end)
             n_nodes, n_lines = len(points), end - start
             if n_nodes == 0:
                 width = self.embedding_size if per_line else self.input_size
