@@ -15,6 +15,18 @@ def check_embedding_params(chunk_dim, workers):
 
 
 def check_streamlines(streamlines):
+    if len(streamlines) == 0:
+        return
+    data = getattr(streamlines, '_data', None)
+    if (
+        isinstance(data, np.ndarray)
+        and isinstance(getattr(streamlines, '_offsets', None), np.ndarray)
+        and isinstance(getattr(streamlines, '_lengths', None), np.ndarray)
+    ):
+        if data.ndim == 2 and data.shape[1] == 3:
+            return
+    elif isinstance(streamlines, np.ndarray) and streamlines.ndim == 3 and streamlines.shape[2] == 3:
+        return
     for i, line in enumerate(streamlines):
         shape = np.shape(line)
         if len(shape) != 2 or shape[1] != 3:
